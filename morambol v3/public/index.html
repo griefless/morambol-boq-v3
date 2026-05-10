@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en-ZA">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Morambol Supplies — BOQ Price Intelligence</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <style>
+    :root{--bg:#0f1115;--card:#181b21;--accent:#3b82f6;--text:#e2e8f0;--muted:#94a3b8;--success:#22c55e;--warning:#f59e0b;--border:#2d3340}
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);line-height:1.5}
+    .container{max-width:1200px;margin:0 auto;padding:20px}
+    .topbar{display:flex;align-items:center;gap:12px;padding:16px;background:var(--card);border-radius:12px;margin-bottom:24px;border:1px solid var(--border)}
+    .logo{font-size:1.5rem;font-weight:700;color:var(--accent)}
+    .status{margin-left:auto;font-size:.85rem;color:var(--muted)}
+    .upload-zone{border:2px dashed var(--border);border-radius:12px;padding:40px;text-align:center;background:var(--card);transition:.2s}
+    .upload-zone:hover{border-color:var(--accent)}
+    .btn{background:var(--accent);color:#fff;border:none;padding:10px 18px;border-radius:8px;cursor:pointer;font-weight:500;margin-top:12px}
+    .btn:disabled{opacity:.5;cursor:not-allowed}
+    .table-wrap{overflow-x:auto;margin-top:24px;background:var(--card);border-radius:12px;border:1px solid var(--border)}
+    table{width:100%;border-collapse:collapse;font-size:.9rem}
+    th,td{padding:12px 14px;text-align:left;border-bottom:1px solid var(--border)}
+    th{background:#1e222b;font-weight:600;color:var(--muted)}
+    .badge{padding:3px 8px;border-radius:10px;font-size:.7rem;font-weight:600;vertical-align:middle}
+    .badge-success{background:#14532d;color:#4ade80}
+    .badge-warning{background:#78350f;color:#fbbf24}
+    .note{font-size:.78rem;color:var(--muted);display:block;margin-top:4px;font-style:italic}
+    .progress{height:4px;background:#2d3340;border-radius:4px;margin:16px 0;overflow:hidden}
+    .progress-bar{height:100%;background:var(--accent);width:0%;transition:width .3s}
+    .hidden{display:none}
+    .error{background:#450a0a;color:#fca5a5;padding:12px;border-radius:8px;margin-top:12px;font-size:.85rem}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="topbar">
+      <div class="logo">MORAMBOL <span style="color:var(--muted)">BOQ Intelligence</span></div>
+      <div class="status" id="status">Ready</div>
+    </div>
+
+    <div class="upload-zone" id="dropZone">
+      <h3>Upload your BOQ</h3>
+      <p style="color:var(--muted);margin:8px 0">Supports <strong>.xlsx · .xls · .csv · .pdf</strong> — South African client formats</p>
+      <input type="file" id="boqFile" accept=".xlsx,.xls,.csv,.pdf" style="display:none">
+      <button class="btn" onclick="document.getElementById('boqFile').click()">Select File</button>
+      <div class="progress hidden" id="progressWrap"><div class="progress-bar" id="progressBar"></div></div>
+      <div id="errorMsg" class="error hidden"></div>
+    </div>
+
+    <div class="table-wrap hidden" id="reportWrap">
+      <div style="padding:16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
+        <h3>BOQ Price Analysis Report</h3>
+        <div style="display:flex;gap:8px">
+          <button class="btn" onclick="window.print()">Print / PDF</button>
+          <button class="btn" onclick="exportCSV()">Export CSV</button>
+        </div>
+      </div>
+      <table id="resultsTable">
+        <thead>
+          <tr>
+            <th>Item</th><th>Description</th><th>Unit</th><th>Qty</th>
+            <th>Best Supplier</th><th>Unit Rate</th><th>Amount</th><th>vs BOQ</th><th>Notes</th>
+          </tr>
+        </thead>
+        <tbody id="tableBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    const API = '/.netlify/functions/search-prices';
+    let boqData = [];
+
+    document.getElementById('boqFile').addEventListener('change', handleFile);
+    document.getElementById('dropZone').addEventListener('drop', async (e) => {
+      e.preventDefault();
+      if (e.dataTransfer.files.length) await processFile(e.dataTransfer.files[0]);
+    });
+
+    async function handleFile(e) { if (e.target.files.length) await processFile(e.target.files[0]); }
+
+    async function processFile(file) {
+      resetUI();
+      const ext = file.name.split('.').pop().toLowerCase();
+      if (!['xlsx','xls','csv','pdf'].includes(ext)) return showError('Unsupported format. Use .xlsx, .xls, .csv, or .pdf');
+      setStatus('Parsing document...');
+      showProgress(10);
+
+      try {
+        if (['pdf'].includes(ext)) {
+          boqData = await parsePDF(file);
+        } else {
+          const buffer = await file.arrayBuffer();
+          const wb = XLSX.read(buffer, {type:'array'});
+          boqData = extractBOQFromSheet(wb.Sheets[wb.SheetNames[0]]);
+        }
+        if (!boqData.length) return showError('No BOQ lines detected. Ensure file contains Item/Description/Unit/Qty columns.');
+        showProgress(30);
+        await runPriceSearch();
+      } catch (err) {
+        console.error(err);
+        showError(`Parse error: ${err.message}`);
+      }
+    }
+
+    async function parsePDF(file) {
+      const arrayBuffer = await file.arrayBuffer();
+      const pdf = await pdfjsLib.getDocument({data: arrayBuffer}).promise;
+      let fullText = '';
+      for (let i = 1; i <= pdf.numPages; i++) {
+        const page = await pdf.getPage(i);
+        const content = await page.getTextContent();
+        fullText += content.items.map(i => i.str).join(' ') + '\n';
+      }
+      return parseBOQFromText(fullText);
+    }
+
+    function parseBOQFromText(text) {
+      const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      const parsed = [];
+      for (const line of lines) {
+        // Skip headers/footers/page numbers
+        if (/^page\s*\d|rfq|bill of quantities|item\s+description|unit\s+qty|sub.?total|vat|grand total/i.test(line)) continue;
+        // Split by common delimiters
+        const parts = line.split(/[\t|,;]+/).map(s => s.trim()).filter(Boolean);
+        if (parts.length < 2) continue;
+        let item = '', desc = '', unit = '', qty = '';
+        // Heuristic mapping based on typical SA BOQ layouts
+        if (parts.length >= 4) { item=parts[0]; desc=parts[1]; unit=parts[2]; qty=parts[3]; }
+        else if (parts.length === 3) { item=''; desc=parts[0]; unit=parts[1]; qty=parts[2]; }
+        else { desc=parts[0]; unit='no'; qty='1'; }
+        // Clean numeric qty
+        qty = qty.replace(/[^\d.]/g, '');
+        if (isNaN(qty) || parseFloat(qty) <= 0) qty = '1';
+        if (desc.length > 5) parsed.push({ item: item||'-', description: desc, unit: unit||'no', qty: parseFloat(qty) });
+      }
+      return parsed;
+    }
+
+    function extractBOQFromSheet(sheet) {
+      const json = XLSX.utils.sheet_to_json(sheet, {header:1, defval:''});
+      const data = [];
+      for (let i = 0; i < json.length; i++) {
+        const row = json[i];
+        if (!row || row.length < 2) continue;
+        // Skip header rows
+        if (/item|description|unit|qty|quantity|rate|amount/i.test(String(row[0]))) continue;
+        const desc = String(row[1] || row[0]).trim();
+        if (!desc || desc.length < 3) continue;
+        const item = String(row[0] || '').trim() || '-';
+        const unit = String(row[2] || 'no').trim().toLowerCase() || 'no';
+        const qty = parseFloat(String(row[3] || row[2] || '1').replace(/[^\d.]/g, '')) || 1;
+        data.push({ item, description: desc, unit, qty });
+      }
+      return data;
+    }
+
+    async function runPriceSearch() {
+      const tbody = document.getElementById('tableBody');
+      tbody.innerHTML = '';
+      setStatus('Searching SA suppliers...');
+      for (let i = 0; i < boqData.length; i++) {
+        const item = boqData[i];
+        showProgress(30 + Math.round((i / boqData.length) * 60));
+        const row = document.createElement('tr');
+        row.innerHTML = `<td>${item.item}</td><td>${item.description}</td><td>${item.unit}</td><td>${item.qty}</td><td colspan="4" class="note">🔍 Searching...</td>`;
+        tbody.appendChild(row);
+        try {
+          const res = await fetch(`${API}?action=search&q=${encodeURIComponent(item.description)}`, {signal: AbortSignal.timeout(25000)});
+          const data = await res.json();
+          renderRow(row, item, data);
+        } catch (err) {
+          console.warn(`Search failed for ${item.description}:`, err);
+          row.cells[4].innerHTML = `<span class="badge badge-warning">⚠️ Search Timed Out</span>`;
+          row.cells[5].textContent = '—';
+          row.cells[6].textContent = '—';
+          row.cells[7].textContent = '—';
+          row.cells[8].innerHTML = '<span class="note">Manual verification recommended</span>';
+        }
+      }
+      showProgress(100);
+      setTimeout(() => { document.getElementById('reportWrap').classList.remove('hidden'); setStatus('Analysis Complete'); }, 300);
+    }
+
+    function renderRow(row, item, data) {
+      if (!data.suppliers || !data.suppliers.length) {
+        row.cells[4].innerHTML = `<span class="badge badge-warning">⚠️ No Live Results</span>`;
+        row.cells[5].textContent = '—'; row.cells[6].textContent = '—'; row.cells[7].textContent = '—';
+        row.cells[8].innerHTML = '<span class="note">Check description or contact suppliers</span>';
+        return;
+      }
+      const best = data.suppliers[0];
+      const amount = (best.price * item.qty).toFixed(2);
+      const badge = best._estimated 
+        ? '<span class="badge badge-warning">Estimate</span>' 
+        : '<span class="badge badge-success">Live</span>';
+      row.cells[4].innerHTML = `<strong>${best.name}</strong> ${badge}`;
+      row.cells[5].textContent = `R${best.price.toLocaleString('en-ZA', {minimumFractionDigits:2})}`;
+      row.cells[6].textContent = `R${Number(amount).toLocaleString('en-ZA', {minimumFractionDigits:2})}`;
+      row.cells[7].textContent = data._note || '—';
+      row.cells[8].innerHTML = best._note ? `<span class="note">${best._note}</span>` : '<span class="note">—</span>';
+    }
+
+    function setStatus(msg) { document.getElementById('status').textContent = msg; }
+    function showProgress(pct) { 
+      const w = document.getElementById('progressWrap');
+      const b = document.getElementById('progressBar');
+      w.classList.remove('hidden'); b.style.width = pct + '%';
+      if (pct >= 100) setTimeout(() => w.classList.add('hidden'), 1500);
+    }
+    function resetUI() { 
+      document.getElementById('tableBody').innerHTML = ''; 
+      document.getElementById('reportWrap').classList.add('hidden');
+      document.getElementById('errorMsg').classList.add('hidden');
+    }
+    function showError(msg) { 
+      const e = document.getElementById('errorMsg'); 
+      e.textContent = msg; e.classList.remove('hidden'); 
+      setStatus('Error'); 
+    }
+    function exportCSV() {
+      let csv = 'Item,Description,Unit,Qty,Supplier,Price,Amount,Note\n';
+      document.querySelectorAll('#tableBody tr').forEach(r => {
+        const cols = Array.from(r.cells).map(c => `"${c.innerText.replace(/"/g,'""')}"`);
+        csv += cols.join(',') + '\n';
+      });
+      const blob = new Blob([csv], {type:'text/csv'});
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'morambol-boq-report.csv'; a.click();
+    }
+  </script>
+</body>
+</html>
