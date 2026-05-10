@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Morambol Supplies — BOQ Price Intelligence</title>
+  <!-- Libraries for Excel and PDF parsing -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
   <style>
@@ -14,7 +15,7 @@
     .topbar{display:flex;align-items:center;gap:12px;padding:16px;background:var(--card);border-radius:12px;margin-bottom:24px;border:1px solid var(--border)}
     .logo{font-size:1.5rem;font-weight:700;color:var(--accent)}
     .status{margin-left:auto;font-size:.85rem;color:var(--muted)}
-    .upload-zone{border:2px dashed var(--border);border-radius:12px;padding:40px;text-align:center;background:var(--card);transition:.2s}
+    .upload-zone{border:2px dashed var(--border);border-radius:12px;padding:40px;text-align:center;background:var(--card);transition:.2s;position:relative}
     .upload-zone:hover{border-color:var(--accent)}
     .btn{background:var(--accent);color:#fff;border:none;padding:10px 18px;border-radius:8px;cursor:pointer;font-weight:500;margin-top:12px}
     .btn:disabled{opacity:.5;cursor:not-allowed}
@@ -69,7 +70,9 @@
   </div>
 
   <script>
+    // Initialize PDF.js Worker
     pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    
     const API = '/.netlify/functions/search-prices';
     let boqData = [];
 
@@ -79,12 +82,16 @@
       if (e.dataTransfer.files.length) await processFile(e.dataTransfer.files[0]);
     });
 
-    async function handleFile(e) { if (e.target.files.length) await processFile(e.target.files[0]); }
+    async function handleFile(e) { 
+      if (e.target.files.length) await processFile(e.target.files[0]); 
+    }
 
     async function processFile(file) {
       resetUI();
       const ext = file.name.split('.').pop().toLowerCase();
+      
       if (!['xlsx','xls','csv','pdf'].includes(ext)) return showError('Unsupported format. Use .xlsx, .xls, .csv, or .pdf');
+      
       setStatus('Parsing document...');
       showProgress(10);
 
@@ -94,8 +101,12 @@
         } else {
           const buffer = await file.arrayBuffer();
           const wb = XLSX.read(buffer, {type:'array'});
-          boqData = extractBOQFromSheet(wb.Sheets[wb.SheetNames[0]]);
+          // Handle Excel sheets
+          if (wb.SheetNames.length > 0) {
+            boqData = extractBOQFromSheet(wb.Sheets[wb.SheetNames[0]]);
+          }
         }
+        
         if (!boqData.length) return showError('No BOQ lines detected. Ensure file contains Item/Description/Unit/Qty columns.');
         showProgress(30);
         await runPriceSearch();
@@ -106,34 +117,55 @@
     }
 
     async function parsePDF(file) {
-      const arrayBuffer = await file.arrayBuffer();
-      const pdf = await pdfjsLib.getDocument({data: arrayBuffer}).promise;
-      let fullText = '';
-      for (let i = 1; i <= pdf.numPages; i++) {
-        const page = await pdf.getPage(i);
-        const content = await page.getTextContent();
-        fullText += content.items.map(i => i.str).join(' ') + '\n';
+      try {
+        const arrayBuffer = await file.arrayBuffer();
+        const pdf = await pdfjsLib.getDocument({data: arrayBuffer}).promise;
+        let fullText = '';
+        
+        for (let i = 1; i <= pdf.numPages; i++) {
+          const page = await pdf.getPage(i);
+          const content = await page.getTextContent();
+          // Simple text extraction for basic PDF parsing
+          if (content && content.items) {
+            fullText += content.items.map(item => item.str).join(' ') + '\n';
+          }
+        }
+        return parseBOQFromText(fullText);
+      } catch (err) {
+        console.error("PDF Parse Error:", err);
+        throw new Error("Failed to read PDF text. Is it a scanned image?");
       }
-      return parseBOQFromText(fullText);
     }
 
     function parseBOQFromText(text) {
       const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
       const parsed = [];
+      
       for (const line of lines) {
-        // Skip headers/footers/page numbers
+        // Skip headers/footers
         if (/^page\s*\d|rfq|bill of quantities|item\s+description|unit\s+qty|sub.?total|vat|grand total/i.test(line)) continue;
+        
         // Split by common delimiters
         const parts = line.split(/[\t|,;]+/).map(s => s.trim()).filter(Boolean);
         if (parts.length < 2) continue;
+        
         let item = '', desc = '', unit = '', qty = '';
+        
         // Heuristic mapping based on typical SA BOQ layouts
-        if (parts.length >= 4) { item=parts[0]; desc=parts[1]; unit=parts[2]; qty=parts[3]; }
-        else if (parts.length === 3) { item=''; desc=parts[0]; unit=parts[1]; qty=parts[2]; }
-        else { desc=parts[0]; unit='no'; qty='1'; }
+        if (parts.length >= 4) { 
+          item=parts[0]; desc=parts[1]; unit=parts[2]; qty=parts[3]; 
+        }
+        else if (parts.length === 3) { 
+          item=''; desc=parts[0]; unit=parts[1]; qty=parts[2]; 
+        }
+        else { 
+          desc=parts[0]; unit='no'; qty='1'; 
+        }
+        
         // Clean numeric qty
         qty = qty.replace(/[^\d.]/g, '');
         if (isNaN(qty) || parseFloat(qty) <= 0) qty = '1';
+        
         if (desc.length > 5) parsed.push({ item: item||'-', description: desc, unit: unit||'no', qty: parseFloat(qty) });
       }
       return parsed;
@@ -147,11 +179,14 @@
         if (!row || row.length < 2) continue;
         // Skip header rows
         if (/item|description|unit|qty|quantity|rate|amount/i.test(String(row[0]))) continue;
+        
         const desc = String(row[1] || row[0]).trim();
         if (!desc || desc.length < 3) continue;
+        
         const item = String(row[0] || '').trim() || '-';
         const unit = String(row[2] || 'no').trim().toLowerCase() || 'no';
         const qty = parseFloat(String(row[3] || row[2] || '1').replace(/[^\d.]/g, '')) || 1;
+        
         data.push({ item, description: desc, unit, qty });
       }
       return data;
@@ -160,13 +195,28 @@
     async function runPriceSearch() {
       const tbody = document.getElementById('tableBody');
       tbody.innerHTML = '';
-      setStatus('Searching SA suppliers...');
+      setStatus('Searching South African suppliers...');
+      
       for (let i = 0; i < boqData.length; i++) {
         const item = boqData[i];
         showProgress(30 + Math.round((i / boqData.length) * 60));
+        
         const row = document.createElement('tr');
-        row.innerHTML = `<td>${item.item}</td><td>${item.description}</td><td>${item.unit}</td><td>${item.qty}</td><td colspan="4" class="note">🔍 Searching...</td>`;
+        // CRITICAL FIX: Create all cells individually to avoid "undefined" errors later
+        // Indices: 0:Item, 1:Desc, 2:Unit, 3:Qty, 4:Best Supplier, 5:Rate, 6:Amount, 7:vs BOQ, 8:Notes
+        row.innerHTML = `
+          <td>${item.item}</td>
+          <td>${item.description}</td>
+          <td>${item.unit}</td>
+          <td>${item.qty}</td>
+          <td class="note">🔍 Searching...</td>
+          <td class="note">...</td>
+          <td class="note">...</td>
+          <td class="note">...</td>
+          <td class="note">...</td>
+        `;
         tbody.appendChild(row);
+        
         try {
           const res = await fetch(`${API}?action=search&q=${encodeURIComponent(item.description)}`, {signal: AbortSignal.timeout(25000)});
           const data = await res.json();
@@ -187,15 +237,19 @@
     function renderRow(row, item, data) {
       if (!data.suppliers || !data.suppliers.length) {
         row.cells[4].innerHTML = `<span class="badge badge-warning">⚠️ No Live Results</span>`;
-        row.cells[5].textContent = '—'; row.cells[6].textContent = '—'; row.cells[7].textContent = '—';
+        row.cells[5].textContent = '—'; 
+        row.cells[6].textContent = '—'; 
+        row.cells[7].textContent = '—';
         row.cells[8].innerHTML = '<span class="note">Check description or contact suppliers</span>';
         return;
       }
+      
       const best = data.suppliers[0];
       const amount = (best.price * item.qty).toFixed(2);
       const badge = best._estimated 
         ? '<span class="badge badge-warning">Estimate</span>' 
         : '<span class="badge badge-success">Live</span>';
+        
       row.cells[4].innerHTML = `<strong>${best.name}</strong> ${badge}`;
       row.cells[5].textContent = `R${best.price.toLocaleString('en-ZA', {minimumFractionDigits:2})}`;
       row.cells[6].textContent = `R${Number(amount).toLocaleString('en-ZA', {minimumFractionDigits:2})}`;
